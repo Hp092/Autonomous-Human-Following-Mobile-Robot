@@ -20,6 +20,8 @@ from tf2_ros import Buffer, TransformListener, TransformException
 import tf2_geometry_msgs
 from tf_transformations import quaternion_from_euler
 
+from .multi_tracker import MultiPersonTracker
+
 
 @dataclass
 class AlphaBeta:
@@ -137,6 +139,11 @@ class TargetTracker(Node):
         self.position_filter = PositionFilter(window_size=7, min_confidence=3)
         self.distance_filter = AlphaBeta(alpha=0.25)
 
+        # Multi-person tracker
+        self.multi_tracker = MultiPersonTracker(max_age=5, min_hits=1, iou_threshold=0.3)
+        self.tracked_id = None
+        self.frames_without_detection = 0
+
         self.target_msg = Bool()
         self.target_msg.data = False
 
@@ -196,7 +203,7 @@ class TargetTracker(Node):
 
     def compute_heading(self, center):
         x_norm = (center[0] - self.cx) / self.fx
-        theta_cam = -math.atan(x_norm) 
+        theta_cam = -math.atan(x_norm)
 
         dx, dy = 0.0635, 0.0381
         x_c, y_c = math.cos(theta_cam), math.sin(theta_cam)
@@ -283,28 +290,62 @@ class TargetTracker(Node):
         self.compressed_image_vis_pub.publish(compressed_out_msg)
 
     def select_target(self, results):
+        """Use multi-person tracker to get stable detections with IDs."""
         if results.boxes is None or len(results.boxes) == 0:
+            self.frames_without_detection += 1
+            if self.frames_without_detection > 10:
+                self.tracked_id = None
+                self.position_filter.reset()
             return None
 
+        # Get person detections above confidence threshold
         boxes = results.boxes.xyxy.cpu().numpy()
         classes = results.boxes.cls.cpu().numpy()
         scores = results.boxes.conf.cpu().numpy()
 
-        best = None
-        max_area = 0.0
-
+        detections = []
         for box, cls, score in zip(boxes, classes, scores):
-            if int(cls) != self.person_class_idx:
-                continue
-            if float(score) < self.confidence_threshold:
-                continue
+            if int(cls) == self.person_class_idx and float(score) >= self.confidence_threshold:
+                detections.append(box.tolist())
 
-            x1, y1, x2, y2 = box
-            area = max(0.0, (x2 - x1) * (y2 - y1))
+        if not detections:
+            self.frames_without_detection += 1
+            if self.frames_without_detection > 10:
+                self.tracked_id = None
+                self.position_filter.reset()
+            return None
 
-            if area > max_area:
-                max_area = area
-                best = (x1, y1, x2, y2, float(score))
+        self.frames_without_detection = 0
+        tracks = self.multi_tracker.update(detections)
+
+        if not tracks:
+            return None
+
+        # On initial acquisition, lock onto the largest (closest) track
+        if self.tracked_id is None:
+            max_area = 0.0
+            for x1, y1, x2, y2, track_id in tracks:
+                area = (x2 - x1) * (y2 - y1)
+                if area > max_area:
+                    max_area = area
+                    self.tracked_id = track_id
+
+        # Stay on the locked ID
+        best = None
+        for x1, y1, x2, y2, track_id in tracks:
+            if track_id == self.tracked_id:
+                best = (x1, y1, x2, y2, 1.0)
+                break
+
+        # If our tracked ID disappeared, fall back to largest remaining track
+        if best is None:
+            max_area = 0.0
+            for x1, y1, x2, y2, track_id in tracks:
+                area = (x2 - x1) * (y2 - y1)
+                if area > max_area:
+                    max_area = area
+                    best = (x1, y1, x2, y2, 1.0)
+                    self.tracked_id = track_id
 
         return best
 
@@ -321,6 +362,11 @@ class TargetTracker(Node):
     ):
         cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
         cv2.circle(frame, (center_x, center_y), 5, (0, 255, 0), -1)
+
+        # Show track ID
+        if self.tracked_id is not None:
+            cv2.putText(frame, f'ID:{self.tracked_id}', (x1, y1 - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
         text_x = x2 + 10
         distance_text = (
